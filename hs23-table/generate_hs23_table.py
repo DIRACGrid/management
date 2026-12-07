@@ -1,25 +1,34 @@
 #!/usr/bin/env python
 """Generate the pre-aggregated HS23 score table shipped with DIRAC.
 
-Downloads the HEPiX HEPScore23 scores CSV, validates it, aggregates it to one
-entry per (normalized CPU model, SMT state) and writes the JSON file that
-DIRAC bundles as ``src/DIRAC/WorkloadManagementSystem/Client/data/HS23scores.json``
-(see DIRAC's ``HS23Table.py`` and ``docs/adr/0001-hs23-cpu-power-from-hepix-table.md``).
+Downloads the HEPiX benchmark results -- the HEPScore23 scores CSVs
+(``HS23scores.csv`` and ``jobprobes_withHS23.csv``) plus the legacy HS06 result
+pages, whose scores count one to one as HS23 (the WLCG convention) -- validates
+them, aggregates them to one entry per (normalized CPU model, SMT state, source)
+and writes the JSON file that DIRAC bundles as
+``src/DIRAC/WorkloadManagementSystem/Client/data/HS23scores.json`` (see DIRAC's
+``HS23Table.py`` and ``docs/adr/0001-hs23-cpu-power-from-hepix-table.md``).
 
 The aggregation is a ``# Meas``-weighted mean of ``Score/Ncores`` over all rows
-matching the key, mirroring what the HEPiX table publishes per server.
+matching the key, mirroring what the HEPiX table publishes per server. Model
+names are matched ignoring spaces, vendor words, the clock frequency and the
+number of cores, so that the variants of a model name collapse onto one entry.
+The results of virtual machines (QEMU,
+KVM, ...) are excluded: their model name doesn't tell the CPU of the host, so
+the score of one of them doesn't apply to the others.
 
 Usage:
     python generate_hs23_table.py --output HS23scores.json
-    python generate_hs23_table.py --csv-file HS23scores.csv --output HS23scores.json
+    python generate_hs23_table.py --source-file URL=PATH --output HS23scores.json  # offline
 
-The output is deterministic for a given CSV content (sorted entries, stable
+The output is deterministic for given input content (sorted entries, stable
 model-string choice), so a plain diff tells whether anything changed.
 """
 
 import argparse
 import csv
 import hashlib
+import html
 import io
 import json
 import re
@@ -28,54 +37,87 @@ from pathlib import Path
 
 import requests
 
-DEFAULT_CSV_URL = "https://raw.githubusercontent.com/HEPiX-Forum/hepix-forum.github.io/master/_data/HS23scores.csv"
+DEFAULT_HS23_URLS = [
+    "https://raw.githubusercontent.com/HEPiX-Forum/hepix-forum.github.io/master/_data/HS23scores.csv",
+    "https://raw.githubusercontent.com/HEPiX-Forum/hepix-forum.github.io/master/_data/jobprobes_withHS23.csv",
+]
+# HS06 results of older CPU models, which count one to one as HS23 (the WLCG convention)
+DEFAULT_HS06_URLS = [
+    f"https://w3.hepix.org/benchmarking/{page}.html"
+    for page in ["sl7-x86_64-gcc48", "sl6-x86_64-gcc48", "sl6-x86_64-gcc44", "sl5-x86_64-gcc446"]
+]
 
-REQUIRED_COLUMNS = ("CPU", "SMT enabled", "Score/Ncores", "# Meas")
+REQUIRED_HS23_COLUMNS = ("CPU", "SMT enabled", "Score/Ncores", "# Meas")
+
+# The model name of a virtual machine doesn't tell the CPU of the host, so the HEPiX
+# results of one of them don't apply to the others
+VIRTUAL_CPU_MODEL = re.compile(r"QEMU|KVM|Virtual|Processor ?\(|EPYC-|12xx|E56xx|Corei79xx|Core i7 9xx", re.I)
 
 
 def normalize_cpu_model(model):
     """Normalize a CPU model string for use as lookup key.
 
-    Must stay in sync with ``DIRAC.WorkloadManagementSystem.Client.HS23Table.normalizeCpuModel``:
-    lower-case everything, drop the frequency suffix, squash the spacing
-    variants of ``(R)`` and collapse repeated whitespace.
+    Names match when they agree apart from spaces, vendor words, the clock
+    frequency and the number of cores, e.g. ``Intel(R) Xeon(R) CPU E5-2630 v4
+    @ 2.20GHz``, ``Intel Xeon E5-2630v4`` and their space-less variant are one
+    key. Must stay in sync with
+    ``DIRAC.WorkloadManagementSystem.Client.HS23Table.normalizeCpuModel``.
     """
-    model = model.lower()
-    model = model.split("@", 1)[0]
-    model = re.sub(r"\s*\(r\)\s*", "(r)", model)
-    model = re.sub(r"\s+", " ", model).strip()
-    return model
+    # The number of cores of AMD models, e.g. "AMD EPYC 7302 16-Core Processor"
+    key = re.sub(r"\s+\d+-CORE\b", "", str(model).upper())
+    key = re.sub(r"\s+", "", key)
+    key = re.sub(r"\(R\)|\(TM\)|@.*$|CPU|PROCESSOR|INTEL|XEON|AMD", "", key)
+    # Without spaces the number of cores follows the model number, e.g. "EPYC7551P32-CORE"
+    key = re.sub(r"(\d{4}[A-Z]*)\d{1,3}-CORE$", r"\1", key)
+    key = re.sub(r"\d+-CORE$", "", key)
+    # "E5-2670 0" is the first version of the E5-2670
+    key = re.sub(r"^(E5-\d{4}[A-Z]?)0$", r"\1", key)
+    return key.strip("-")
 
 
-def parse_rows(text):
-    """Parse the CSV into rows, skipping and reporting unparsable ones.
+def _normalize_date(date):
+    """Normalize a date of the HEPiX results (jobprobes uses ISO8601) to the
+    ``YYYY-MM-DD HH:MM:SS`` format of the HS23scores CSV, so that dates compare."""
+    date = (date or "").strip()
+    if date.endswith("Z"):
+        date = date[:-1]
+    return date.replace("T", " ")
+
+
+def parse_hs23_csv(text):
+    """Parse a HEPiX HS23 results CSV (``HS23scores.csv`` or
+    ``jobprobes_withHS23.csv``, same columns), skipping and reporting unparsable
+    rows and the results of virtual machines.
 
     :return: (rows, anomalies) with rows a list of dicts and anomalies a list
              of (reason, raw row) tuples
     """
-    rows = []
-    anomalies = []
+    rows, anomalies = [], []
     reader = csv.DictReader(io.StringIO(text))
-    missing = [column for column in REQUIRED_COLUMNS if column not in (reader.fieldnames or [])]
+    missing = [column for column in REQUIRED_HS23_COLUMNS if column not in (reader.fieldnames or [])]
     if missing:
         raise ValueError(f"CSV is missing the required column(s): {', '.join(missing)}")
 
     for raw in reader:
+        cpu = (raw.get("CPU") or "").strip()
+        if VIRTUAL_CPU_MODEL.search(cpu):
+            anomalies.append(("virtual machine model", cpu))
+            continue
         try:
-            cpu = (raw["CPU"] or "").strip()
-            smt = int(raw["SMT enabled"])
+            smt = int(float(raw["SMT enabled"]))
             scorePerCore = float(raw["Score/Ncores"])
-            measurements = int(raw["# Meas"] or 0)
+            measurements = int(float(raw["# Meas"] or 0))
             if not cpu or smt not in (0, 1) or scorePerCore <= 0 or measurements < 0:
                 raise ValueError("out-of-range value")
             rows.append(
                 {
                     "CPU": cpu,
                     "SMT": smt,
+                    "Source": "HS23",
                     "ScorePerCore": scorePerCore,
                     "Measurements": measurements,
-                    "first_date": (raw.get("first_date") or "").strip(),
-                    "last_date": (raw.get("last_date") or "").strip(),
+                    "first_date": _normalize_date(raw.get("first_date")),
+                    "last_date": _normalize_date(raw.get("last_date")),
                 }
             )
         except (KeyError, TypeError, ValueError) as err:
@@ -83,8 +125,49 @@ def parse_rows(text):
     return rows, anomalies
 
 
+def parse_hs06_page(page):
+    """Parse a legacy HEPiX HS06 results page (HTML table, one row per machine).
+
+    The HS06 score of a machine counts one to one as HS23 (the WLCG convention);
+    per logical core it is HS06 divided by the number of runs. The SMT state is
+    only known when the cores column says "HT on" or "HT off".
+
+    :return: (rows, anomalies), see parse_hs23_csv
+    """
+    rows, anomalies = [], []
+    for rawRow in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S):
+        cells = [
+            html.unescape(re.sub(r"<[^>]+>", "", cell)).strip()
+            for cell in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", rawRow, re.S)
+        ]
+        try:
+            # CPU, HS06, clock speed, cache size, cores (runs) e.g. "40 HT on", ...
+            if len(cells) < 5 or cells[0] == "CPU":
+                continue  # not a result row
+            if not re.fullmatch(r"[\d.]+", cells[1]):
+                raise ValueError("no HS06 score")
+            runs = re.match(r"\d+", cells[4])
+            if not runs or int(runs.group()) == 0:
+                raise ValueError("no core count")
+            ht = re.search(r"HT\s*(on|off)", cells[4], re.I)
+            rows.append(
+                {
+                    "CPU": cells[0],
+                    "SMT": None if ht is None else int(ht.group(1).lower() == "on"),
+                    "Source": "HS06",
+                    "ScorePerCore": float(cells[1]) / int(runs.group()),
+                    "Measurements": 1,
+                    "first_date": "",
+                    "last_date": "",
+                }
+            )
+        except ValueError as err:
+            anomalies.append((str(err), cells[0] if cells else rawRow))
+    return rows, anomalies
+
+
 def aggregate(rows):
-    """Combine the rows into one entry per (normalized model, SMT state).
+    """Combine the rows into one entry per (normalized model, SMT state, source).
 
     The per-core score is the ``# Meas``-weighted mean of ``Score/Ncores`` (rows
     with no measurement count weigh 1). The ``original`` model string kept for
@@ -93,13 +176,14 @@ def aggregate(rows):
     """
     groups = {}
     for row in rows:
-        key = (normalize_cpu_model(row["CPU"]), row["SMT"])
+        key = (normalize_cpu_model(row["CPU"]), row["SMT"], row["Source"])
         group = groups.setdefault(
             key,
             {
                 "model": key[0],
                 "original": row["CPU"],
                 "smt": key[1],
+                "source": key[2],
                 "weightedScore": 0.0,
                 "weightSum": 0.0,
                 "measurements": 0,
@@ -121,12 +205,13 @@ def aggregate(rows):
             group["original"] = row["CPU"]
 
     entries = []
-    for group in sorted(groups.values(), key=lambda g: (g["model"], g["smt"])):
+    for group in sorted(groups.values(), key=lambda g: (g["model"], g["source"], g["smt"] is None, g["smt"] or 0)):
         entries.append(
             {
                 "model": group["model"],
                 "original": group["original"],
                 "smt": group["smt"],
+                "source": group["source"],
                 "score_per_core": round(group["weightedScore"] / group["weightSum"], 1),
                 "measurements": group["measurements"],
                 "rows": group["rows"],
@@ -137,43 +222,65 @@ def aggregate(rows):
     return entries
 
 
-def build_table(text, sourceUrl):
-    """Build the output table dict from CSV text."""
-    rows, anomalies = parse_rows(text)
+def build_table(sources):
+    """Build the output table dict from (url, text) sources.
+
+    A source ending in ``.html`` is a legacy HS06 results page, anything else a
+    HEPiX HS23 results CSV.
+    """
+    rows, anomalies = [], []
+    for url, text in sources:
+        parser = parse_hs06_page if url.endswith(".html") else parse_hs23_csv
+        parsedRows, skippedRows = parser(text)
+        rows.extend(parsedRows)
+        anomalies.extend(skippedRows)
     if not rows:
-        raise ValueError("No parsable row in the CSV")
+        raise ValueError("No parsable row in the sources")
     entries = aggregate(rows)
     return {
-        "source": sourceUrl,
-        "source_hash": "sha256:" + hashlib.sha256(text.encode()).hexdigest(),
-        "data_as_of": max(entry["last_date"] for entry in entries if entry["last_date"]),
+        "sources": [
+            {"url": url, "hash": "sha256:" + hashlib.sha256(text.encode()).hexdigest()} for url, text in sources
+        ],
+        "data_as_of": max((entry["last_date"] for entry in entries if entry["last_date"]), default=""),
         "entries": entries,
     }, anomalies
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv-url", default=DEFAULT_CSV_URL, help="URL of the HEPiX HS23 scores CSV")
-    parser.add_argument("--csv-file", help="read the CSV from this file instead of downloading it")
+    parser.add_argument(
+        "--source-file",
+        action="append",
+        default=[],
+        metavar="URL=PATH",
+        help="read the source at URL from this file instead of downloading it",
+    )
     parser.add_argument("--output", required=True, help="path of the JSON file to write")
     args = parser.parse_args()
 
-    if args.csv_file:
-        text = Path(args.csv_file).read_text()
-    else:
-        response = requests.get(args.csv_url, timeout=120)
-        response.raise_for_status()
-        text = response.text
+    given = dict(source.split("=", 1) for source in args.source_file)
+    sources = []
+    for url in DEFAULT_HS23_URLS + DEFAULT_HS06_URLS:
+        if url in given:
+            text = Path(given[url]).read_text()
+        else:
+            response = requests.get(url, timeout=120)
+            response.raise_for_status()
+            text = response.text
+        sources.append((url, text))
 
-    table, anomalies = build_table(text, args.csv_url)
+    table, anomalies = build_table(sources)
     for reason, cpu in anomalies:
         print(f"ANOMALY: skipping row ({reason}): {cpu}", file=sys.stderr)
 
     output = Path(args.output)
     output.write_text(json.dumps(table, indent=2, ensure_ascii=False) + "\n")
+    perSource = {}
+    for entry in table["entries"]:
+        perSource[entry["source"]] = perSource.get(entry["source"], 0) + entry["rows"]
     print(
-        f"Wrote {len(table['entries'])} entries ({sum(entry['rows'] for entry in table['entries'])} rows,"
-        f" {len(anomalies)} anomalies skipped) to {output}, data as of {table['data_as_of']}"
+        f"Wrote {len(table['entries'])} entries ({perSource}) to {output},"
+        f" data as of {table['data_as_of']}"
     )
     return 0
 
