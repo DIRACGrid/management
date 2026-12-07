@@ -79,7 +79,7 @@ def test_parse_hs06_page():
 def test_aggregate_weighted_mean(table):
     # (182 x 15.3 + 11 x 15.8 + 1 x 15.0 + 3460 x 17.0) / 3654, the rows of both HS23
     # files combined, the row with no measurement count weighing 1
-    entry = next(e for e in table["entries"] if e["model"] == "EPYC7302" and e["smt"] == 1)
+    entry = next(e for e in table["models"]["EPYC7302"] if e["smt"] == 1)
     assert entry["score_per_core"] == 16.9
     assert entry["measurements"] == 3653
     assert entry["rows"] == 4
@@ -90,15 +90,16 @@ def test_aggregate_weighted_mean(table):
 
 
 def test_aggregate_one_entry_per_key(table):
-    # one entry per (model, SMT, source), sorted, SMT unknown last
-    keys = [(e["model"], e["source"], e["smt"]) for e in table["entries"]]
-    assert len(keys) == len(set(keys)) == 6
-    assert keys == sorted(keys, key=lambda k: (k[0], k[1], k[2] is None, k[2] or 0))
-    assert keys[-1] == ("OPTERON6272", "HS06", None)
+    # the models are keyed by normalized model name, sorted, and each has one entry per
+    # (SMT state, source), sorted with the SMT state unknown last
+    flat = [(name, e["source"], e["smt"]) for name, modelEntries in table["models"].items() for e in modelEntries]
+    assert len(flat) == len(set(flat)) == 6
+    assert flat == sorted(flat, key=lambda k: (k[0], k[1], k[2] is None, k[2] or 0))
+    assert list(table["models"]) == sorted(table["models"])
 
 
 def test_hs06_counts_one_to_one_as_hs23(table):
-    entry = next(e for e in table["entries"] if e["model"] == "E5-2660V3")
+    entry = table["models"]["E5-2660V3"][0]
     assert entry["source"] == "HS06"
     assert entry["score_per_core"] == 12.2
 

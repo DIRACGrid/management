@@ -167,7 +167,8 @@ def parse_hs06_page(page):
 
 
 def aggregate(rows):
-    """Combine the rows into one entry per (normalized model, SMT state, source).
+    """Combine the rows into one entry per (normalized model, SMT state, source), grouped in a
+    dict keyed by the normalized model name, so that lookups are direct.
 
     The per-core score is the ``# Meas``-weighted mean of ``Score/Ncores`` (rows
     with no measurement count weigh 1). The ``original`` model string kept for
@@ -204,11 +205,10 @@ def aggregate(rows):
         if (len(row["CPU"]), row["CPU"]) < (len(group["original"]), group["original"]):
             group["original"] = row["CPU"]
 
-    entries = []
+    models = {}
     for group in sorted(groups.values(), key=lambda g: (g["model"], g["source"], g["smt"] is None, g["smt"] or 0)):
-        entries.append(
+        models.setdefault(group["model"], []).append(
             {
-                "model": group["model"],
                 "original": group["original"],
                 "smt": group["smt"],
                 "source": group["source"],
@@ -219,7 +219,7 @@ def aggregate(rows):
                 "last_date": group["last_date"],
             }
         )
-    return entries
+    return {name: models[name] for name in sorted(models)}
 
 
 def build_table(sources):
@@ -236,13 +236,14 @@ def build_table(sources):
         anomalies.extend(skippedRows)
     if not rows:
         raise ValueError("No parsable row in the sources")
-    entries = aggregate(rows)
+    models = aggregate(rows)
+    entries = [entry for modelEntries in models.values() for entry in modelEntries]
     return {
         "sources": [
             {"url": url, "hash": "sha256:" + hashlib.sha256(text.encode()).hexdigest()} for url, text in sources
         ],
         "data_as_of": max((entry["last_date"] for entry in entries if entry["last_date"]), default=""),
-        "entries": entries,
+        "models": models,
     }, anomalies
 
 
@@ -276,10 +277,13 @@ def main():
     output = Path(args.output)
     output.write_text(json.dumps(table, indent=2, ensure_ascii=False) + "\n")
     perSource = {}
-    for entry in table["entries"]:
-        perSource[entry["source"]] = perSource.get(entry["source"], 0) + entry["rows"]
+    entries = 0
+    for modelEntries in table["models"].values():
+        for entry in modelEntries:
+            entries += 1
+            perSource[entry["source"]] = perSource.get(entry["source"], 0) + entry["rows"]
     print(
-        f"Wrote {len(table['entries'])} entries ({perSource}) to {output},"
+        f"Wrote {len(table['models'])} models ({entries} entries, {perSource}) to {output},"
         f" data as of {table['data_as_of']}"
     )
     return 0
