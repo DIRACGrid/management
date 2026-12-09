@@ -5,9 +5,10 @@ Downloads the HEPiX benchmark results -- the HEPScore23 scores CSVs
 (``HS23scores.csv`` and ``jobprobes_withHS23.csv``) plus the legacy HS06 result
 pages, whose scores count one to one as HS23 (the WLCG convention) -- validates
 them, aggregates them to one entry per (normalized CPU model, SMT state, source)
-and writes the JSON file that DIRAC bundles as
-``src/DIRAC/WorkloadManagementSystem/Client/data/HS23scores.json`` (see DIRAC's
-``HS23Table.py`` and ``docs/adr/0001-hs23-cpu-power-from-hepix-table.md``).
+and writes the table that DIRAC bundles as
+``dirac-common/src/DIRACCommon/WorkloadManagementSystem/Client/data/HS23scores.csv``.
+The default output format is CSV (see ``write_csv``); ``--format json`` writes the
+same table as JSON instead.
 
 The aggregation is a ``# Meas``-weighted mean of ``Score/Ncores`` over all rows
 matching the key, mirroring what the HEPiX table publishes per server. Model
@@ -18,8 +19,8 @@ KVM, ...) are excluded: their model name doesn't tell the CPU of the host, so
 the score of one of them doesn't apply to the others.
 
 Usage:
-    python generate_hs23_table.py --output HS23scores.json
-    python generate_hs23_table.py --source-file URL=PATH --output HS23scores.json  # offline
+    python generate_hs23_table.py --output HS23scores.csv
+    python generate_hs23_table.py --source-file URL=PATH --output HS23scores.csv  # offline
 
 The output is deterministic for given input content (sorted entries, stable
 model-string choice), so a plain diff tells whether anything changed.
@@ -48,6 +49,19 @@ DEFAULT_HS06_URLS = [
 ]
 
 REQUIRED_HS23_COLUMNS = ("CPU", "SMT enabled", "Score/Ncores", "# Meas")
+
+# The columns of the CSV output, in the order of the rows (see write_csv)
+CSV_COLUMNS = [
+    "cpu",
+    "source",
+    "smt",
+    "score_per_core",
+    "measurements",
+    "rows",
+    "first_date",
+    "last_date",
+    "original",
+]
 
 # The model name of a virtual machine doesn't tell the CPU of the host, so the HEPiX
 # results of one of them don't apply to the others
@@ -247,6 +261,39 @@ def build_table(sources):
     }, anomalies
 
 
+def write_csv(table, output):
+    """Write the table as CSV, the format of the ``hs23_reference.csv`` of LHCbDIRAC: a
+    provenance header (one comment line with the data-as-of date, one per source with its
+    content hash), then one row per (normalized model, SMT state, source)."""
+    with output.open("w", newline="") as file:
+        file.write(f"# HEPiX benchmark results of {table['data_as_of']}\n")
+        for source in table["sources"]:
+            file.write(f"# {source['url']} {source['hash']}\n")
+        writer = csv.writer(file)
+        writer.writerow(CSV_COLUMNS)
+        for name, modelEntries in table["models"].items():
+            for entry in modelEntries:
+                writer.writerow(
+                    [
+                        name,
+                        entry["source"],
+                        entry["smt"] if entry["smt"] is not None else "",
+                        entry["score_per_core"],
+                        entry["measurements"],
+                        entry["rows"],
+                        entry["first_date"],
+                        entry["last_date"],
+                        entry["original"],
+                    ]
+                )
+
+
+def write_json(table, output):
+    """Write the table as JSON: a dict keyed by normalized model name, each model with its
+    entries per SMT state and source."""
+    output.write_text(json.dumps(table, indent=2, ensure_ascii=False) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -256,7 +303,8 @@ def main():
         metavar="URL=PATH",
         help="read the source at URL from this file instead of downloading it",
     )
-    parser.add_argument("--output", required=True, help="path of the JSON file to write")
+    parser.add_argument("--output", required=True, help="path of the file to write")
+    parser.add_argument("--format", choices=("csv", "json"), default="csv", help="format of the output")
     args = parser.parse_args()
 
     given = dict(source.split("=", 1) for source in args.source_file)
@@ -275,7 +323,10 @@ def main():
         print(f"ANOMALY: skipping row ({reason}): {cpu}", file=sys.stderr)
 
     output = Path(args.output)
-    output.write_text(json.dumps(table, indent=2, ensure_ascii=False) + "\n")
+    if args.format == "json":
+        write_json(table, output)
+    else:
+        write_csv(table, output)
     perSource = {}
     entries = 0
     for modelEntries in table["models"].values():

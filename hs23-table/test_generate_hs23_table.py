@@ -1,5 +1,6 @@
 """Tests for the HS23 table generator"""
 
+import csv
 import json
 import sys
 from pathlib import Path
@@ -114,6 +115,43 @@ def test_deterministic_output():
     first = generate_hs23_table.build_table(SOURCES)[0]
     second = generate_hs23_table.build_table(SOURCES)[0]
     assert json.dumps(first, indent=2) == json.dumps(second, indent=2)
+
+
+def test_write_csv(table, tmp_path):
+    path = tmp_path / "HS23scores.csv"
+    generate_hs23_table.write_csv(table, path)
+    text = path.read_text()
+    # the provenance header: the data-as-of date, then one line per source with its hash
+    lines = text.splitlines()
+    assert lines[0] == "# HEPiX benchmark results of 2026-08-13"
+    assert lines[1].startswith("# https://example.org/HS23scores.csv sha256:")
+    assert [line.split()[1] for line in lines[2:4]] == [
+        "https://example.org/jobprobes_withHS23.csv",
+        "https://example.org/sl7-x86_64-gcc48.html",
+    ]
+    # one row per entry
+    rows = list(csv.DictReader(line for line in lines if not line.startswith("#")))
+    assert len(rows) == 6
+    entry = next(row for row in rows if row["cpu"] == "EPYC7302" and row["smt"] == "0")
+    assert entry == {
+        "cpu": "EPYC7302",
+        "source": "HS23",
+        "smt": "0",
+        "score_per_core": "23.9",
+        "measurements": "356",
+        "rows": "2",
+        "first_date": "2023-05-09",
+        "last_date": "2024-07-21 08:18:37",
+        "original": "AMD EPYC 7302",
+    }
+    # an unknown SMT state (only in the HS06 tables) is an empty field
+    assert next(row for row in rows if row["cpu"] == "OPTERON6272")["smt"] == ""
+
+
+def test_write_json(table, tmp_path):
+    path = tmp_path / "HS23scores.json"
+    generate_hs23_table.write_json(table, path)
+    assert json.loads(path.read_text()) == table
 
 
 def test_normalize_merges_name_variants():
