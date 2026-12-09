@@ -8,20 +8,21 @@ HS06 result pages, whose scores count one to one as HS23 (the WLCG convention). 
 runs the script nightly (`.github/workflows/hs23-table-update.yml`): it downloads the sources,
 validates them (broken rows and the results of virtual machines are skipped and reported), aggregates
 them to one entry per (normalized CPU model, SMT state, source) with a `# Meas`-weighted mean of
-`Score/Ncores`, and writes a CSV by default (provenance header, one row per entry; `--format json`
-writes the same table as JSON), deterministic for given input content. Model names are matched
+`Score/Ncores` (the two HS23 files are distinct sources, `HS23` and `HS23-jobprobes`, as the job
+probes in WLCG job slots score a model differently from the dedicated benchmarks), and writes a CSV by
+default (provenance header, one row per entry; `--format json` writes the same table as JSON),
+deterministic for given input content. Model names are matched
 ignoring spaces, vendor words, the clock frequency and the number of cores, so that the variants of a
 model name collapse onto one entry. DIRAC then opens or updates a PR
 whenever the derived table changed — new CPU models or score changes — never merged automatically.
 
-Context: DIRACGrid/DIRAC#8871 (issue) and DIRACGrid/DIRAC#8870 (PR), ADR
-`docs/adr/0001-hs23-cpu-power-from-hepix-table.md` in the DIRAC repository.
+Context: DIRACGrid/DIRAC#8871 (issue) and DIRACGrid/DIRAC#8870 (PR).
 
 ## Usage
 
 ```bash
-python generate_hs23_table.py --output HS23scores.json
-python generate_hs23_table.py --source-file URL=PATH --output HS23scores.json  # offline
+python generate_hs23_table.py --output HS23scores.csv
+python generate_hs23_table.py --source-file URL=PATH --output HS23scores.csv  # offline
 ```
 
 ## Tests
@@ -30,6 +31,7 @@ python generate_hs23_table.py --source-file URL=PATH --output HS23scores.json  #
 pytest hs23-table/test_generate_hs23_table.py
 ```
 
-One test pins `normalize_cpu_model` to be idempotent and in sync with
-`DIRAC.WorkloadManagementSystem.Client.HS23Table.normalizeCpuModel` — the two implementations must
-not drift (DIRAC additionally matches on the original CSV strings as a safety net).
+`normalize_cpu_model` must stay in sync with
+`DIRAC.WorkloadManagementSystem.Client.HS23Table.normalizeCpuModel`: DIRAC's tests check that its
+normalization gives the key of every row of the bundled table from its `original` model string, and
+DIRAC additionally matches on the original strings as a safety net.

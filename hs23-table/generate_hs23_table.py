@@ -10,6 +10,14 @@ and writes the table that DIRAC bundles as
 The default output format is CSV (see ``write_csv``); ``--format json`` writes the
 same table as JSON instead.
 
+Each file is a source of its own: ``HS23`` (the dedicated benchmarks of
+``HS23scores.csv``), ``HS23-jobprobes`` (the benchmarking jobs in WLCG job slots
+of ``jobprobes_withHS23.csv``) and ``HS06`` (the legacy pages). The job probes
+run on shared production nodes and score a model consistently differently from
+the dedicated benchmarks, and they hold most of the measurements, so pooling
+them would let them override the dedicated results; DIRAC prefers ``HS23``,
+then ``HS23-jobprobes``, then ``HS06``.
+
 The aggregation is a ``# Meas``-weighted mean of ``Score/Ncores`` over all rows
 matching the key, mirroring what the HEPiX table publishes per server. Model
 names are matched ignoring spaces, vendor words, the clock frequency and the
@@ -49,6 +57,10 @@ DEFAULT_HS06_URLS = [
 ]
 
 REQUIRED_HS23_COLUMNS = ("CPU", "SMT enabled", "Score/Ncores", "# Meas")
+
+# The source of the rows of a HEPiX HS23 results CSV, by file name: the job probes are
+# kept apart from the dedicated benchmarks (see the module docstring)
+HS23_SOURCES = {"HS23scores.csv": "HS23", "jobprobes_withHS23.csv": "HS23-jobprobes"}
 
 # The columns of the CSV output, in the order of the rows (see write_csv)
 CSV_COLUMNS = [
@@ -98,10 +110,12 @@ def _normalize_date(date):
     return date.replace("T", " ")
 
 
-def parse_hs23_csv(text):
+def parse_hs23_csv(text, source="HS23"):
     """Parse a HEPiX HS23 results CSV (``HS23scores.csv`` or
     ``jobprobes_withHS23.csv``, same columns), skipping and reporting unparsable
     rows and the results of virtual machines.
+
+    :param source: the source of the rows, see ``HS23_SOURCES``
 
     :return: (rows, anomalies) with rows a list of dicts and anomalies a list
              of (reason, raw row) tuples
@@ -127,7 +141,7 @@ def parse_hs23_csv(text):
                 {
                     "CPU": cpu,
                     "SMT": smt,
-                    "Source": "HS23",
+                    "Source": source,
                     "ScorePerCore": scorePerCore,
                     "Measurements": measurements,
                     "first_date": _normalize_date(raw.get("first_date")),
@@ -240,12 +254,17 @@ def build_table(sources):
     """Build the output table dict from (url, text) sources.
 
     A source ending in ``.html`` is a legacy HS06 results page, anything else a
-    HEPiX HS23 results CSV.
+    HEPiX HS23 results CSV, whose source is told by its file name (``HS23_SOURCES``).
     """
     rows, anomalies = [], []
     for url, text in sources:
-        parser = parse_hs06_page if url.endswith(".html") else parse_hs23_csv
-        parsedRows, skippedRows = parser(text)
+        if url.endswith(".html"):
+            parsedRows, skippedRows = parse_hs06_page(text)
+        else:
+            fileName = url.rsplit("/", 1)[-1]
+            if fileName not in HS23_SOURCES:
+                raise ValueError(f"Unknown HEPiX HS23 results file: {url}")
+            parsedRows, skippedRows = parse_hs23_csv(text, HS23_SOURCES[fileName])
         rows.extend(parsedRows)
         anomalies.extend(skippedRows)
     if not rows:

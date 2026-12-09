@@ -50,7 +50,7 @@ def table():
 
 def test_parse_hs23_csv_skips_anomalies():
     rowsCsv, anomaliesCsv = generate_hs23_table.parse_hs23_csv(CSV)
-    rowsProbes, anomaliesProbes = generate_hs23_table.parse_hs23_csv(JOBPROBES)
+    rowsProbes, anomaliesProbes = generate_hs23_table.parse_hs23_csv(JOBPROBES, "HS23-jobprobes")
     rows, anomalies = rowsCsv + rowsProbes, anomaliesCsv + anomaliesProbes
     # the QEMU row is a virtual machine, skipped and reported
     assert len(rows) == 7
@@ -60,6 +60,8 @@ def test_parse_hs23_csv_skips_anomalies():
     # jobprobes dates are normalized to the format of HS23scores
     assert rows[5]["first_date"] == "2023-08-28 16:58:24"
     assert rows[5]["SMT"] == 1
+    assert {row["Source"] for row in rowsCsv} == {"HS23"}
+    assert {row["Source"] for row in rowsProbes} == {"HS23-jobprobes"}
 
 
 def test_parse_hs23_csv_missing_column():
@@ -78,23 +80,36 @@ def test_parse_hs06_page():
 
 
 def test_aggregate_weighted_mean(table):
-    # (182 x 15.3 + 11 x 15.8 + 1 x 15.0 + 3460 x 17.0) / 3654, the rows of both HS23
-    # files combined, the row with no measurement count weighing 1
-    entry = next(e for e in table["models"]["EPYC7302"] if e["smt"] == 1)
-    assert entry["score_per_core"] == 16.9
-    assert entry["measurements"] == 3653
-    assert entry["rows"] == 4
+    # (182 x 15.3 + 11 x 15.8 + 1 x 15.0) / 194, the row with no measurement count weighing 1
+    entry = next(e for e in table["models"]["EPYC7302"] if e["smt"] == 1 and e["source"] == "HS23")
+    assert entry["score_per_core"] == 15.3
+    assert entry["measurements"] == 193
+    assert entry["rows"] == 3
     assert entry["first_date"] == "2023-02-22"
     assert entry["last_date"] == "2026-08-13"
-    # the name variants of the two files are one entry, the shortest name is kept
+    assert entry["original"] == "AMD EPYC 7302 16-Core Processor"
+
+
+def test_aggregate_jobprobes_apart(table):
+    # the job probes are a source of their own, not pooled with the dedicated benchmarks
+    entries = {(e["source"], e["smt"]): e for e in table["models"]["EPYC7302"]}
+    assert set(entries) == {("HS23", 0), ("HS23", 1), ("HS23-jobprobes", 0), ("HS23-jobprobes", 1)}
+    entry = entries[("HS23-jobprobes", 1)]
+    assert entry["score_per_core"] == 17.0
+    assert entry["measurements"] == 3460
     assert entry["original"] == "AMD EPYC 7302"
+
+
+def test_unknown_hs23_file():
+    with pytest.raises(ValueError, match="Unknown HEPiX HS23 results file"):
+        generate_hs23_table.build_table([("https://example.org/other.csv", CSV)])
 
 
 def test_aggregate_one_entry_per_key(table):
     # the models are keyed by normalized model name, sorted, and each has one entry per
     # (SMT state, source), sorted with the SMT state unknown last
     flat = [(name, e["source"], e["smt"]) for name, modelEntries in table["models"].items() for e in modelEntries]
-    assert len(flat) == len(set(flat)) == 6
+    assert len(flat) == len(set(flat)) == 8
     assert flat == sorted(flat, key=lambda k: (k[0], k[1], k[2] is None, k[2] or 0))
     assert list(table["models"]) == sorted(table["models"])
 
@@ -131,18 +146,18 @@ def test_write_csv(table, tmp_path):
     ]
     # one row per entry
     rows = list(csv.DictReader(line for line in lines if not line.startswith("#")))
-    assert len(rows) == 6
-    entry = next(row for row in rows if row["cpu"] == "EPYC7302" and row["smt"] == "0")
+    assert len(rows) == 8
+    entry = next(row for row in rows if row["cpu"] == "EPYC7302" and row["smt"] == "0" and row["source"] == "HS23")
     assert entry == {
         "cpu": "EPYC7302",
         "source": "HS23",
         "smt": "0",
         "score_per_core": "23.9",
-        "measurements": "356",
-        "rows": "2",
+        "measurements": "336",
+        "rows": "1",
         "first_date": "2023-05-09",
-        "last_date": "2024-07-21 08:18:37",
-        "original": "AMD EPYC 7302",
+        "last_date": "2023-06-27",
+        "original": "AMD EPYC 7302 16-Core Processor",
     }
     # an unknown SMT state (only in the HS06 tables) is an empty field
     assert next(row for row in rows if row["cpu"] == "OPTERON6272")["smt"] == ""
@@ -170,8 +185,9 @@ def test_normalize_merges_name_variants():
         assert generate_hs23_table.normalize_cpu_model(name) == "EPYC7551P"
 
 
-def test_normalize_synced_with_dirac():
-    # keep the generator's normalization in sync with DIRAC's HS23Table.normalizeCpuModel
+def test_normalize_idempotent():
+    # a key normalizes to itself; DIRAC's tests check that its HS23Table.normalizeCpuModel gives
+    # the key of every row of the bundled table from its original model string
     models = [
         "Intel(R) Xeon(R) CPU E5-2630 v3 @ 2.40GHz",
         "INTEL(R) XEON(R) GOLD 6530",
@@ -182,18 +198,4 @@ def test_normalize_synced_with_dirac():
     ]
     for model in models:
         key = generate_hs23_table.normalize_cpu_model(model)
-        assert generate_hs23_table.normalize_cpu_model(key) == key  # idempotent
-        assert DIRAC_normalizeCpuModel(model) == key
-
-
-def DIRAC_normalizeCpuModel(model):
-    """The normalization of DIRAC's HS23Table, kept in sync with this module's one."""
-    import re
-
-    key = re.sub(r"\s+\d+-CORE\b", "", str(model).upper())
-    key = re.sub(r"\s+", "", key)
-    key = re.sub(r"\(R\)|\(TM\)|@.*$|CPU|PROCESSOR|INTEL|XEON|AMD", "", key)
-    key = re.sub(r"(\d{4}[A-Z]*)\d{1,3}-CORE$", r"\1", key)
-    key = re.sub(r"\d+-CORE$", "", key)
-    key = re.sub(r"^(E5-\d{4}[A-Z]?)0$", r"\1", key)
-    return key.strip("-")
+        assert generate_hs23_table.normalize_cpu_model(key) == key
