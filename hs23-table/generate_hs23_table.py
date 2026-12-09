@@ -311,7 +311,8 @@ def main():
     sources = []
     for url in DEFAULT_HS23_URLS + DEFAULT_HS06_URLS:
         if url in given:
-            text = Path(given[url]).read_text()
+            # no newline translation, so that the content hash is the one of the download
+            text = Path(given[url]).read_bytes().decode()
         else:
             response = requests.get(url, timeout=120)
             response.raise_for_status()
