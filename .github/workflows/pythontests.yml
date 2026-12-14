@@ -1,0 +1,53 @@
+name: Python tests
+
+on: [push, pull_request]
+
+# A new push to the same branch/PR cancels the previous run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Runs on the upstream repository (or on forks where the maintainer allows
+  # it): the pre-commit hooks run on all repositories, the pytest job only on
+  # upstream (a fork can still run it manually)
+  pytest:
+    name: pytest
+    runs-on: ubuntu-latest
+    if: github.event_name != 'push' || github.repository == 'DIRACGrid/management'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          cache: true
+          manifest-path: hs23-table/pixi.toml
+          environments: test
+
+      - name: Run the HS23 table generator tests
+        working-directory: hs23-table
+        run: pixi run -e test run-tests
+
+  pre-commit:
+    name: pre-commit
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      # Not pre-commit/action: it calls actions/cache by tag, which the
+      # organization policy rejects
+      - name: Install pre-commit
+        run: pip install pre-commit==4.7.0
+      - name: Run pre-commit
+        run: pre-commit run --all-files --show-diff-on-failure --color=always
