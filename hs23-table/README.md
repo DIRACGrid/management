@@ -15,20 +15,26 @@ deterministic for given input content. Model names are matched
 ignoring spaces, vendor words, the clock frequency and the number of cores, so that the variants of a
 model name collapse onto one entry. DIRAC then opens or updates a PR
 whenever the derived table changed — new CPU models or score changes — never merged automatically.
+The DIRAC PR targets `integration`: the `auto/hs23-table-update` branch is a bot branch in a fork of
+the repository, and the refresh PR runs the repository's CI (a scheduled run cannot open a PR that
+triggers `pull_request` checks on its own).
 
 Context: DIRACGrid/DIRAC#8871 (issue) and DIRACGrid/DIRAC#8870 (PR).
 
 ## Usage
 
+The environment is a Pixi project (`pixi.toml`, locked in `pixi.lock`):
+
 ```bash
-python generate_hs23_table.py --output HS23scores.csv
-python generate_hs23_table.py --source-file URL=PATH --output HS23scores.csv  # offline
+pixi install
+pixi run hs23 --output HS23scores.csv  # `pixi run -e generate hs23 ...` from anywhere
+# offline: --source-file URL=PATH per source instead of downloading it
 ```
 
 ## Tests
 
 ```bash
-pytest hs23-table/test_generate_hs23_table.py
+pixi run -e test run-tests
 ```
 
 `normalize_cpu_model` must stay in sync with

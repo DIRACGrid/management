@@ -1,0 +1,38 @@
+# Pixi project for the HS23 table generator (see README.md).
+#
+# The DIRAC repository runs `hs23` nightly in
+# .github/workflows/hs23-table-update.yml, and the generator tests run here in
+# the CI of this repository. pixi.lock keeps both fresh: renovate refreshes the
+# lock file, and the `exclude-newer` cooldown applies when the environment is
+# (re)solved.
+
+[workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+# Supply-chain cooldown: when (re)solving, skip conda and PyPI releases newer
+# than 7 days. DIRAC's nightly job installs from pixi.lock without re-solving,
+# so its runtime is unaffected; a (re)solve only happens here and locally.
+[workspace.exclude-newer]
+cutoff = "7d"
+
+[dependencies]
+python = ">=3.11"
+requests = "*"
+pytest = "*"
+
+# `pixi run hs23` runs the generator with its arguments, e.g.
+# `pixi run hs23 --output HS23scores.csv`
+[feature]
+[feature.hs23.tasks]
+hs23 = "python generate_hs23_table.py"
+
+# `pixi run -e test run-tests` runs the generator tests
+[feature.check.tasks]
+run-tests = "pytest ."
+
+[environments]
+# Generate the HS23 table snapshot (DIRAC's nightly job)
+generate = ["hs23"]
+# Run the generator tests (the CI of this repository)
+test = ["check"]
